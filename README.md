@@ -33,7 +33,7 @@ $[Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes("YOUR_URL_HERE"
 
 5. Deploy it to users
 
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;You now give the collector.exe to users.
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;You now give the SerialGrabber.exe to users.
 User workflow is VERY simple:
 
 &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;>Run exe
