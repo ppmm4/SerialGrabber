@@ -11,6 +11,7 @@ from functools import wraps
 import base64
 import sys
 import ctypes
+from typing import Dict, Iterable, Tuple
 
 ERROR_LOG = [] 
 
@@ -27,7 +28,6 @@ def ensure_single_instance():
         messagebox.showerror("Already Running", "This application is already open.")
         root.destroy()
         sys.exit(0)
-
 
 def log_error(error_msg, context=""): # basic error logging
     timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -59,25 +59,27 @@ def send_error_log(context, critical_error): # send collected errors
             "computer_name": safe_powershell_query("$env:COMPUTERNAME", "Error Report") or "Unknown",
             "username": safe_powershell_query("$env:USERNAME", "Error Report") or "Unknown"
              }
-        
+
+        try:
+            url = get_flow_url()
+        except ValueError as exc:
+            log_error(str(exc), "Error Report")
+            return
+
         headers = {'Content-Type': 'application/json'}
         response = requests.post(
-            get_flow_url(), 
-            json=error_payload, 
+            url,
+            json=error_payload,
             headers=headers,
             timeout=10
         )
-        
+
     except Exception as e:
         pass  # ignore send fails
        
-
-
 def get_flow_url():
     encoded = " " # encode your url in base 64 and paste it here.
     return base64.b64decode(encoded).decode()
-
-
 
 def validate_serial(serial): # serial checks
     if not serial or not isinstance(serial, str):
@@ -106,7 +108,6 @@ def validate_serial(serial): # serial checks
     
     return True
 
-
 def safe_powershell_query(cmd, context=""): # run PS quietly
     try:
         result = subprocess.check_output(
@@ -128,8 +129,47 @@ def safe_powershell_query(cmd, context=""): # run PS quietly
         log_error(f"Unexpected error in PowerShell command '{cmd}': {e}", context)
         return None
 
+
+def run_powershell_batch(commands: Iterable[Tuple[str, str]], context: str = "Batch Query") -> Dict[str, str]:
+    # PowerShell script that evaluates each command into a hashtable.
+    script_parts = [
+        "$ErrorActionPreference='SilentlyContinue';",
+        "$props = [ordered]@{}"
+    ]
+
+    for label, cmd in commands:
+        # avoid breaking the script if the command throws by wrapping in try/catch.
+        script_parts.append(
+            f"try {{ $props['{label}'] = {cmd} }} catch {{ $props['{label}'] = $null }}"
+        )
+
+    script_parts.append("$props | ConvertTo-Json -Depth 4")
+    script = "; ".join(script_parts)
+
+    try:
+        raw = subprocess.check_output(
+            ["powershell", "-NoProfile", "-command", script],
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=20
+        ).decode().strip()
+
+        if not raw:
+            raise ValueError("Empty PowerShell output")
+
+        return json.loads(raw)
+
+    except subprocess.TimeoutExpired:
+        log_error("PowerShell batch timeout", context)
+    except json.JSONDecodeError as e:
+        log_error(f"PowerShell batch JSON error: {e}", context)
+    except Exception as e:
+        log_error(f"PowerShell batch failed: {e}", context)
+
+    return {}
+
 def get_all_serials(): # grab all serial sources
-    
+
     all_serials = {}
 
     serial_sources = [
@@ -140,25 +180,28 @@ def get_all_serials(): # grab all serial sources
         ("product_wmic", "wmic csproduct get identifyingnumber /format:value | findstr IdentifyingNumber="),
         ("motherboard_serial", "(Get-CimInstance Win32_BaseBoard).SerialNumber")
     ]   # you can add more commands here and declare them in the code.
-    
-    for label, cmd in serial_sources:
-        result = safe_powershell_query(cmd, f"Serial Detection - {label}")
 
-        if result and "=" in result:
+    batch_results = run_powershell_batch(serial_sources, "Serial Detection Batch")
+
+    for label, cmd in serial_sources:
+        result = batch_results.get(label)
+
+        # some WMIC outputs include "key=value" so normalize them here.
+        if isinstance(result, str) and "=" in result:
             result = result.split("=", 1)[1].strip()
 
         if result:
             all_serials[label] = result
-
         else:
-            all_serials[label] = "Not found"
-    
-    return all_serials
-    
+            # fallback to single-query path if the batch missed this field.
+            single_result = safe_powershell_query(cmd, f"Serial Detection - {label}") if not batch_results else None
 
-        
-    
-        
+            if single_result and "=" in single_result:
+                single_result = single_result.split("=", 1)[1].strip()
+
+            all_serials[label] = single_result if single_result else "Not found"
+
+    return all_serials
     
 def get_serial_number(all_serials): # this gives priority to the best output.
     priority_order = ["bios_serial", "system_product_serial", "system_enclosure_serial", 
@@ -208,6 +251,12 @@ def safe_user_input(title, prompt, required=True): # user dialog
 
 
 def send_data_with_retry(payload, max_attempts=3): # retry send logic
+    try:
+        url = get_flow_url()
+    except ValueError as exc:
+        log_error(str(exc), "Data Send")
+        return False
+
     for attempt in range(max_attempts):
         try:
             headers = {
@@ -216,7 +265,7 @@ def send_data_with_retry(payload, max_attempts=3): # retry send logic
             }
             
             response = requests.post(
-                get_flow_url(), 
+                url, 
                 json=payload, 
                 headers=headers,
                 timeout=15
@@ -309,9 +358,9 @@ def close_progress_window(progress_root):
 
 
 def get_system_info(): # basic system details
-    
+
     info = {}
-    
+
     system_queries = [
         ("computer_name", "$env:COMPUTERNAME"),
         ("username", "$env:USERNAME"),
@@ -322,13 +371,22 @@ def get_system_info(): # basic system details
         ("total_memory", "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory"),
         ("timestamp", "Get-Date -Format 'yyyy-MM-dd HH:mm:ss'")
     ]
-    
+
+    batch_results = run_powershell_batch(system_queries, "System Info Batch")
+
     for label, cmd in system_queries:
-        result = safe_powershell_query(cmd, f"System Info - {label}")
-        info[label] = result if result else "Not detected"
-    
+        result = batch_results.get(label)
+
+        if result:
+            info[label] = result
+        else:
+            # Only do the slower fallback when the batch provides nothing so the
+            # common case stays fast.
+            single_result = safe_powershell_query(cmd, f"System Info - {label}") if not batch_results else None
+            info[label] = single_result if single_result else "Not detected"
+
     return info
-        
+
 def main():
     progress_window = None
     
